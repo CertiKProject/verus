@@ -1345,6 +1345,16 @@ pub(crate) fn mid_ty_to_vir_ghost<'tcx>(
                 unsupported_err!(span, "dyn without a principal trait");
             }
             if non_auto.len() != 1 {
+                // An associated-type binding arrives as its own predicate here, so it
+                // would otherwise be reported as a second trait. Say which it is.
+                for pred in non_auto.iter() {
+                    if matches!(pred.skip_binder(), ExistentialPredicate::Projection(_)) {
+                        unsupported_err!(
+                            span,
+                            "dyn with an associated-type binding (e.g. `dyn T<X = u8>`)"
+                        );
+                    }
+                }
                 unsupported_err!(span, "dyn with more than one trait");
             }
             let dyn_typ = match non_auto[0].skip_binder() {

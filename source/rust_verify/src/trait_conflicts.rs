@@ -28,6 +28,7 @@
 use crate::trait_check_ast::*;
 use crate::trait_check_generate::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use vir::ast::{
     AssocTypeImpl, CrateId, Dt, GenericBoundX, GenericBounds, Ident, Path, Primitive, Sizedness,
     TraitId, TypDecoration, TypDecorationArg,
@@ -284,6 +285,59 @@ fn is_destruct_bound(bound_path: &Path) -> bool {
     bound_path == &destruct_path
 }
 
+fn is_self_bound(b: &vir::ast::GenericBound) -> bool {
+    match &**b {
+        GenericBoundX::Trait(TraitId::Path(_), targs) if targs.len() >= 1 => {
+            matches!(
+                &*targs[0],
+                vir::ast::TypX::TypParam(p) if *p == vir::def::trait_self_type_param()
+            )
+        }
+        _ => false,
+    }
+}
+
+fn supertrait_of_bound(b: &vir::ast::GenericBound) -> Option<(Path, vir::ast::Typs)> {
+    let GenericBoundX::Trait(TraitId::Path(u_path), targs) = &**b else {
+        return None;
+    };
+
+    if targs.len() < 1 {
+        return None;
+    };
+
+    match &*targs[0] {
+        vir::ast::TypX::TypParam(p) if *p == vir::def::trait_self_type_param() =>
+            Some((u_path.clone(), targs.clone())),
+        _ => None,
+    }
+}
+
+fn supertraits_of(tr: &vir::ast::Trait) -> Vec<(Path, vir::ast::Typs)> {
+    tr.x.typ_bounds.iter().filter_map(supertrait_of_bound).collect()
+}
+
+fn subst_params<'a>(
+    u_self: vir::ast::Typ,
+    typ_params: impl Iterator<Item = &'a (vir::ast::Ident, vir::ast::AcceptRecursiveType)>,
+    u_targs: impl Iterator<Item = &'a vir::ast::Typ>,
+) -> HashMap<Ident, vir::ast::Typ> {
+    let mut substs: HashMap<Ident, vir::ast::Typ> = HashMap::new();
+    substs.insert(vir::def::trait_self_type_param(), u_self);
+
+    let params = typ_params.zip(u_targs);
+
+    for ((x, _), targ) in params {
+        substs.insert(x.clone(), targ.clone());
+    }
+
+    substs
+}
+
+fn valid_params(tr: &vir::ast::TraitX, targs: &[vir::ast::Typ]) -> bool {
+    tr.assoc_typs.len() == 0 && tr.typ_params.len() + 1 == targs.len()
+}
+
 pub(crate) fn gen_check_trait_impl_conflicts(
     spans: &crate::spans::SpanContext,
     vir_crate: &vir::ast::Krate,
@@ -410,6 +464,10 @@ pub(crate) fn gen_check_trait_impl_conflicts(
     // This works around https://github.com/rust-lang/rust/issues/57893 .
     // This (and vir::traits::get_dyn_traits) can be removed when that issue is fixed.
     let dyn_traits: HashSet<Path> = vir::traits::get_dyn_traits(vir_crate);
+
+    let traits_by_path: HashMap<Path, &vir::ast::Trait> =
+        vir_crate.traits.iter().map(|t| (t.x.name.clone(), t)).collect();
+
     let mut n_trait: usize = 0;
     for t in &vir_crate.traits {
         if !dyn_traits.contains(&t.x.name) {
@@ -448,6 +506,60 @@ pub(crate) fn gen_check_trait_impl_conflicts(
         ));
         let trait_as_datatype = Box::new(TypX::Datatype(name, Vec::new(), t_args));
         let trait_polarity = rustc_middle::ty::ImplPolarity::Positive;
+
+        // `dyn T` is also a `U` for every supertrait `U` of `T`, transitively.
+
+        let non_self_bounds: GenericBounds =
+            Arc::new(t.x.typ_bounds.iter().filter(|b| !is_self_bound(b)).cloned().collect());
+        let (_, mut super_bounds) = gen_generics(
+            state,
+            &t.x.typ_params.iter().map(|(x, _)| x.clone()).collect(),
+            &non_self_bounds,
+        );
+        let (_, super_a_bounds) = gen_generics(state, &t.x.assoc_typs, &t.x.assoc_typs_bounds);
+        super_bounds.extend(super_a_bounds);
+
+        let mut worklist: Vec<(Path, vir::ast::Typs)> = supertraits_of(t);
+
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some((u_path, u_targs)) = worklist.pop() {
+            if !visited.insert(format!("{:?}{:?}", u_path, u_targs)) {
+                continue;
+            }
+
+            if let Some(u) = traits_by_path.get(&u_path) {
+                if !valid_params(&u.x, &u_targs) {
+                    continue;
+                }
+
+                let substs = subst_params(u_targs[0].clone(), u.x.typ_params.iter(), u_targs[1..].iter());
+
+                for (v_path, v_targs) in supertraits_of(u) {
+                    let v_targs: vir::ast::Typs = Arc::new(
+                        v_targs
+                            .iter()
+                            .map(|typ| vir::sst_util::subst_typ(&substs, typ))
+                            .collect(),
+                    );
+                    worklist.push((v_path, v_targs));
+                }
+            }
+
+            let u_name = state.trait_name(&u_path);
+            let u_args = gen_typ_slice(state, &u_targs[1..]);
+            
+            state.trait_impls.push(TraitImpl {
+                span: spans.from_air_span(&t.span, None),
+                self_typ: self_typ.clone(),
+                generic_params: generic_params.clone(),
+                generic_bounds: super_bounds.clone(),
+                trait_as_datatype: Box::new(TypX::Datatype(u_name, Vec::new(), u_args)),
+                assoc_typs: Vec::new(),
+                trait_polarity,
+                is_clone: false,
+            });
+        }
+
         let decl = TraitImpl {
             span,
             self_typ,
