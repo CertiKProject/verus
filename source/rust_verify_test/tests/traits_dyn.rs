@@ -1416,3 +1416,45 @@ test_verify_one_file! {
         }
     } => Err(err) => assert_one_fails(err)
 }
+
+// `dyn A` must fix the associated types of `A`'s supertraits (`dyn A<T = ()>`),
+// but `DYN%A` records no associated-type bindings. If `dyn A<T = ()>` and
+// `dyn A<T = bool>` were both encoded as `DYN%A`, the supertrait bound `dyn A: S`
+// would let the impl of `R` unfold at both, with one `p` for two different `M::T`,
+// and `false` would follow.
+test_verify_one_file! {
+    #[test] dyn_bound_supertrait_assoc_type_binding_rejected verus_code! {
+        pub trait S { type T; fn s(&self); }
+        pub trait A: S { fn a(&self); }
+        pub struct W<'a, M: ?Sized>(pub &'a M);
+        pub trait R { spec fn p(&self) -> bool; }
+        impl<M: S + ?Sized> R for W<'_, M> {
+            open spec fn p(&self) -> bool { forall |x: M::T, y: M::T| x == y }
+        }
+        proof fn test(w1: W<'_, dyn A<T = ()>>, w2: W<'_, dyn A<T = bool>>) {
+            assert(w1.p() == w2.p());
+            assert(w1.p());
+            assert(!w2.p()) by { assert(true != false); }
+            assert(false);
+        }
+    } => Err(err) => assert_vir_error_msg(err, "Verus does not currently support dyn with more than one trait")
+}
+
+// When the supertrait bound fixes the associated type, `dyn A` is written without
+// a binding, but rustc still adds `T = ()` to its predicates, so Verus rejects it
+// in the same way. If this becomes supported, `DYN%A` must account for the binding
+// before `dyn A: S` is assumed.
+test_verify_one_file! {
+    #[test] dyn_bound_supertrait_assoc_type_fixed verus_code! {
+        pub trait S { type T; fn s(&self); }
+        pub trait A: S<T = ()> { fn a(&self); }
+        pub struct W<'a, M: ?Sized>(pub &'a M);
+        pub trait R { spec fn p(&self) -> bool; }
+        impl<M: S + ?Sized> R for W<'_, M> {
+            open spec fn p(&self) -> bool { forall |x: M::T, y: M::T| x == y }
+        }
+        proof fn test(w: W<'_, dyn A>) {
+            assert(w.p());
+        }
+    } => Err(err) => assert_vir_error_msg(err, "Verus does not currently support dyn with more than one trait")
+}
